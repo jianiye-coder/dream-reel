@@ -10,7 +10,7 @@ name: Quality sweep auto-merge
 # - an allowlist of paths (src/, docs/, tests/unit/ minus the protected ones), regular 100644 files
 #   only, ASCII paths, no "use server" files, no binary or empty changes (pure renames aside), no
 #   existing test modified or removed, at most 150 changed lines in at most 10 files.
-# GitHub merges only after the required checks pass (owner setup in README). Any other event on a
+# GitHub merges only after the required checks pass (owner setup in docs/maintaining.md). Any other event on a
 # sweep PR (a human push, label or reopen, or a manual dispatch) leaves auto-merge off with a comment.
 # Branch protection on main is the backstop either way.
 #
