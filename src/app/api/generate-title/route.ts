@@ -1,9 +1,11 @@
 export const runtime = "nodejs";
+export const maxDuration = 20;
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireUserId } from "@/lib/session";
 import { API_ERROR_CODES } from "@/lib/apiErrors";
+import { AI_BUDGETS, createAiDeadline } from "@/lib/aiDeadline";
 
 const requestSchema = z.object({
   text: z.string().trim().min(1).max(3000),
@@ -82,9 +84,12 @@ export async function POST(request: NextRequest) {
     ? `梦境：${text.slice(0, 1200)}${contextParts.length ? `\n\n补充信息：${contextParts.join("；")}` : ""}`
     : `Dream: ${text.slice(0, 1200)}${contextParts.length ? `\n\nContext: ${contextParts.join("; ")}` : ""}`;
 
+  // a fresh 15 s budget is always above the 3 s floor, so the attempt always starts
+  const attempt = createAiDeadline(AI_BUDGETS.title.totalMs, AI_BUDGETS.title.perAttemptMs).attempt()!;
   try {
     const res = await fetch("https://api.openai.com/v1/chat/completions", {
       method: "POST",
+      signal: attempt.signal,
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
@@ -107,7 +112,12 @@ export async function POST(request: NextRequest) {
     const title = raw.replace(/^["""''「」『』【】《》\s]+|["""''「」『』】》\s]+$/g, "").trim();
 
     return NextResponse.json({ title });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") {
+      return NextResponse.json({ error: API_ERROR_CODES.timeout }, { status: 504 });
+    }
     return NextResponse.json({ error: API_ERROR_CODES.internalError }, { status: 500 });
+  } finally {
+    attempt.done();
   }
 }
