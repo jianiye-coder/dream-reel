@@ -7,7 +7,8 @@
    glyphs a face lacks: the → after an English action in Noto Serif and in IBM Plex Mono is set
    in these metric-adjusted Times New Roman and Arial. */
 :root {
-  --font-nb-serif: "Noto Serif SC Variable", "Noto Serif SC Fallback";
+  /* "… UI" faces (ui-fonts.css) hold just the interface's own characters; everything else falls through to the slices */
+  --font-nb-serif: "Noto Serif SC UI", "Noto Serif SC Variable", "Noto Serif SC Fallback";
   --font-nb-serif-latin: "Noto Serif Variable", "Noto Serif Fallback";
   --font-nb-latin: "Instrument Serif", "Instrument Serif Fallback";
   --font-nb-mono: "IBM Plex Mono", "IBM Plex Mono Fallback";
