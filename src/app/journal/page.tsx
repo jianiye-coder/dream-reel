@@ -506,7 +506,8 @@ export default function JournalPage() {
       }),
     });
 
-    const data = (await res.json()) as AgentReply;
+    // a platform error page is not JSON; fall back to the generic message instead of a SyntaxError
+    const data = (await res.json().catch(() => ({}))) as AgentReply;
 
     if (!res.ok) {
       throw new Error(getApiErrorMessage(data.error, lang, J.signalLost));
@@ -780,7 +781,7 @@ export default function JournalPage() {
         preSleepActivity: preSleepActivity || undefined,
       }),
     });
-    const data = (await res.json()) as {
+    const data = (await res.json().catch(() => ({}))) as {
       mood?: string; stressScore?: number | null;
       people?: string[]; locations?: string[]; symbols?: string[];
       sleepInsight?: string; title?: string; visualBrief?: string; error?: string;
