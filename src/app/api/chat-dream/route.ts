@@ -24,10 +24,13 @@ import {
   type DreamAgentRequestOutcomeInput,
 } from "@/lib/dreamAgentMetrics";
 import { API_ERROR_CODES } from "@/lib/apiErrors";
+import { AI_BUDGETS, createAiDeadline } from "@/lib/aiDeadline";
 import { safeErrorMetadata } from "@/lib/safeServerLog";
 import { buildDreamSupportPrompt, parseDreamSupportResponse, resolveDreamSupportResponse } from "@/lib/dreamSupport";
 
 export const runtime = "nodejs";
+// AI_BUDGETS.chat (55 s) plus generous headroom for sign-in, quota and refund round-trips
+export const maxDuration = 90;
 
 const msgSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -54,7 +57,6 @@ type ChatResponse = {
 
 const OPENAI_MODEL = process.env.OPENAI_MODEL ?? "gpt-5.5";
 const GROQ_MODEL = process.env.GROQ_MODEL ?? "openai/gpt-oss-120b";
-const OPENAI_TIMEOUT_MS = 60_000;
 
 type ModelProvider = {
   name: "openai" | "groq";
@@ -247,22 +249,24 @@ export async function POST(req: NextRequest) {
   let providerAttempts = 0;
   let lastProvider: ModelProvider["name"] | "none" = "none";
   let sawProviderRateLimit = false;
+  const deadline = createAiDeadline(AI_BUDGETS.chat.totalMs, AI_BUDGETS.chat.perAttemptMs);
   for (const provider of modelProviders) {
+    const attempt = deadline.attempt();
+    if (!attempt) {
+      lastFailureWasTimeout = true;
+      break;
+    }
     lastFailureWasTimeout = false;
     providerAttempts += 1;
     lastProvider = provider.name;
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), OPENAI_TIMEOUT_MS);
-      let upstream: Response;
-      try {
-        upstream = await fetch(provider.url, {
+      const upstream = await fetch(provider.url, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${provider.apiKey}`,
             "Content-Type": "application/json",
           },
-          signal: controller.signal,
+          signal: attempt.signal,
           body: JSON.stringify({
             model: provider.model,
             messages: [{ role: "system", content: systemPrompt }, ...upstreamMessages],
@@ -271,9 +275,6 @@ export async function POST(req: NextRequest) {
             response_format: { type: "json_object" },
           }),
         });
-      } finally {
-        clearTimeout(timeout);
-      }
 
       if (!upstream.ok) {
         if (upstream.status === 429) sawProviderRateLimit = true;
@@ -323,6 +324,9 @@ export async function POST(req: NextRequest) {
         provider: provider.name,
         ...safeErrorMetadata(err),
       });
+    } finally {
+      // armed until here, so a provider that stalls mid-body is cut off too
+      attempt.done();
     }
   }
 
