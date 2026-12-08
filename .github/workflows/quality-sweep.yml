@@ -18,7 +18,7 @@ name: Quality sweep
 #   dependency audit and the auto-merge gate with this run's id (PRs opened with GITHUB_TOKEN don't
 #   start pull_request workflows; workflow_dispatch ones do). Or it files the drafted issue.
 # - main-guard: main may only have moved through merged PRs during the run.
-# Branch protection on main is the backstop: see README.
+# Branch protection on main is the backstop: see docs/operations.md.
 
 on:
   schedule:
@@ -35,7 +35,7 @@ concurrency:
 env:
   # keep these identical in quality-automerge.yml (and the list in .github/quality-sweep-prompt.md)
   ALLOWED: '^(src/|docs/|tests/unit/)'
-  PROTECTED: '^(src/app/api/|src/lib/billing\.ts$|src/lib/stripe\.ts$|src/lib/dreams\.ts$|src/lib/safeServerLog\.ts$|src/lib/email\.ts$|src/lib/session\.ts$|src/lib/authRateLimit\.ts$|src/lib/db\.ts$|src/lib/dreamTextEncryption\.ts$|src/auth|src/middleware|src/proxy|src/instrumentation|src/types/next-auth\.d\.ts$|tests/unit/i18n-keys\.test\.ts$|docs/golden-principles\.md$)|(^|/)route\.[jt]sx?$|(^|/)actions?\.[jt]sx?$|(^|/)\.|(^|/)(CLAUDE|AGENTS)\.md$|(^|/)package(-lock)?\.json$|migration'
+  PROTECTED: '^(src/app/api/|src/lib/billing\.ts$|src/lib/stripe\.ts$|src/lib/dreams\.ts$|src/lib/safeServerLog\.ts$|src/lib/email\.ts$|src/lib/session\.ts$|src/lib/authRateLimit\.ts$|src/lib/db\.ts$|src/lib/dreamTextEncryption\.ts$|src/auth|src/middleware|src/proxy|src/instrumentation|src/types/next-auth\.d\.ts$|tests/unit/i18n-keys\.test\.ts$|docs/golden-principles\.md$|docs/operations\.md$)|(^|/)route\.[jt]sx?$|(^|/)actions?\.[jt]sx?$|(^|/)\.|(^|/)(CLAUDE|AGENTS)\.md$|(^|/)package(-lock)?\.json$|migration'
   # ASCII path characters Next.js routes use (letters, digits, . _ / ( ) + @ [ ] -)
   SAFE_PATH: '^[]A-Za-z0-9._/()+@[-]+$'
   SECRET_LIKE: 'sk-ant-|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|xox[abprs]-|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY|CLAUDE_CODE_OAUTH_TOKEN=|x-access-token:'
@@ -63,7 +63,7 @@ jobs:
         run: |
           if [ "$GITHUB_REF" != "refs/heads/main" ]; then echo "::error::the sweep only runs on main"; exit 1; fi
           if [ "$HAS_TOKEN" != "true" ]; then
-            echo "::notice::CLAUDE_CODE_OAUTH_TOKEN is not set; skipping the quality sweep (see README, Code quality)."
+            echo "::notice::CLAUDE_CODE_OAUTH_TOKEN is not set; skipping the quality sweep (see docs/operations.md, Code quality)."
             echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           open=$(gh pr list --repo "$GITHUB_REPOSITORY" --label quality-sweep --state open --json number --jq length)
