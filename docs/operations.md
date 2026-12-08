@@ -57,7 +57,7 @@ Generate each secret independently, for example with `openssl rand -base64 32`. 
 npm run dev
 ```
 
-Open [localhost:3000](http://localhost:3000) and register an account. `ensureSchema()` creates and upgrades the database schema on access, so the configured database role needs schema creation/alteration permissions. There is no separate migration command. Back up an existing database before deploying schema changes.
+Open [localhost:3000](http://localhost:3000) and register an account. Locally, `ensureSchema()` creates and upgrades the database schema on first access. Production migrates at the end of `npm run build` (`npm run migrate` runs it on its own). Either way the configured database role needs permission to create and alter tables. Back up an existing database before deploying schema changes, and follow the expand-then-contract rule in [database.md](database.md).
 
 ## AI Routing and Models
 
@@ -66,7 +66,7 @@ These are the defaults in the source code, not a guarantee of availability from 
 | Feature | Provider selection | Model configuration |
 | --- | --- | --- |
 | Dream analysis | Groq first; OpenAI fallback when configured | `GROQ_ANALYSIS_MODEL` → `GROQ_MODEL` → `openai/gpt-oss-120b`; `OPENAI_ANALYSIS_MODEL` → `gpt-4o-mini` |
-| Dream conversation | Groq first; OpenAI fallback when configured | `GROQ_MODEL` → `openai/gpt-oss-120b`; `OPENAI_MODEL` → `gpt-5.5` |
+| Dream conversation | Groq first; OpenAI fallback when configured. Recall replies stream as NDJSON; support and deterministic replies arrive whole | `GROQ_MODEL` → `openai/gpt-oss-120b`; `OPENAI_MODEL` → `gpt-5.5` |
 | Standalone title generation | OpenAI only | `gpt-4o-mini` |
 | Image generation | Flatkey if `FLATKEY_API_KEY` is set; otherwise OpenAI | `gpt-image-2`, medium quality, one image per request |
 
@@ -166,7 +166,7 @@ src/
     notebook.css          Notebook design system (see DESIGN.md); globals.css holds only the base outside it
   auth.ts                 Credentials authentication and JWT sessions
   lib/
-    db.ts                 Shared connection pool, versioned schema initialization
+    db.ts                 Shared connection pool, versioned schema in one transaction (migrateSchema)
     dreams.ts             Validation, user-scoped SQL, row mapping
     dreamTextEncryption.ts Narrative encryption and key rotation
     dreamFollowUpAgent.ts Conversation state and recall policy
