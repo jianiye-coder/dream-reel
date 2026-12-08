@@ -208,7 +208,10 @@ export default function LandingPage() {
           </div>
           <figure className="nb-print nb-film-print">
             <span className="nb-tape" />
+            {/* each language has its own cut (the notebook's writing is in that language); keyed so a
+                language switch loads the other file instead of keeping the old source */}
             <video
+              key={lang}
               controls
               playsInline
               preload="metadata"
@@ -218,7 +221,7 @@ export default function LandingPage() {
               width={1920}
               height={1080}
             >
-              <source src="/videos/dream-reel-film.mp4" type="video/mp4" />
+              <source src={lang === "en" ? "/videos/dream-reel-film-en.mp4" : "/videos/dream-reel-film.mp4"} type="video/mp4" />
             </video>
             <figcaption className="nb-cap">{L.filmCaption}</figcaption>
           </figure>
