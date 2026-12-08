@@ -5,10 +5,13 @@ import { checkAndConsumeUsage, refundConsumedUsage } from "@/lib/billing";
 import { ZH_DREAM_EMOTION_CALIBRATION } from "@/lib/dreamEmotionCalibration";
 import { getRealityQuestion, mentionsRealityContext } from "@/lib/dreamQuestions";
 import { API_ERROR_CODES } from "@/lib/apiErrors";
+import { AI_BUDGETS, createAiDeadline } from "@/lib/aiDeadline";
 import { safeErrorMetadata, safeValidationIssues } from "@/lib/safeServerLog";
 import { cleanList, limitText } from "@/lib/text";
 
 export const runtime = "nodejs";
+// AI_BUDGETS.analysis (80 s) plus generous headroom for sign-in, quota and refund round-trips
+export const maxDuration = 120;
 
 const requestSchema = z.object({
   text: z.string().trim().min(1).max(4000),
@@ -141,7 +144,6 @@ type ChatCompletionResponse = {
 
 const DEFAULT_OPENAI_ANALYSIS_MODEL = "gpt-4o-mini";
 const DEFAULT_GROQ_ANALYSIS_MODEL = "openai/gpt-oss-120b";
-const ANALYSIS_TIMEOUT_MS = 60_000;
 
 type AnalysisProvider = {
   name: "groq" | "openai";
@@ -247,35 +249,34 @@ export async function POST(request: NextRequest) {
 
     let lastFailure: "upstream" | "timeout" | "invalid-response" = "upstream";
 
+    const deadline = createAiDeadline(AI_BUDGETS.analysis.totalMs, AI_BUDGETS.analysis.perAttemptMs);
     for (const provider of providers) {
+      const attempt = deadline.attempt();
+      if (!attempt) {
+        lastFailure = "timeout";
+        break;
+      }
       try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), ANALYSIS_TIMEOUT_MS);
-        let upstream: Response;
-        try {
-          upstream = await fetch(provider.url, {
+        const upstream = await fetch(provider.url, {
             method: "POST",
             headers: {
               Authorization: `Bearer ${provider.apiKey}`,
               "Content-Type": "application/json",
             },
-            signal: controller.signal,
-            body: JSON.stringify({
-              model: provider.model,
-              messages: [
-                { role: "system", content: systemPrompt },
-                { role: "user", content: userContent },
-              ],
-              max_completion_tokens: provider.name === "groq" ? 3000 : 2000,
-              reasoning_effort: provider.name === "groq" && provider.model.startsWith("openai/gpt-oss-")
-                ? "low"
-                : undefined,
-              response_format: { type: "json_object" },
-            }),
-          });
-        } finally {
-          clearTimeout(timeout);
-        }
+          signal: attempt.signal,
+          body: JSON.stringify({
+            model: provider.model,
+            messages: [
+              { role: "system", content: systemPrompt },
+              { role: "user", content: userContent },
+            ],
+            max_completion_tokens: provider.name === "groq" ? 3000 : 2000,
+            reasoning_effort: provider.name === "groq" && provider.model.startsWith("openai/gpt-oss-")
+              ? "low"
+              : undefined,
+            response_format: { type: "json_object" },
+          }),
+        });
 
         if (!upstream.ok) {
           lastFailure = "upstream";
@@ -337,6 +338,9 @@ export async function POST(request: NextRequest) {
           provider: provider.name,
           ...safeErrorMetadata(providerError),
         });
+      } finally {
+        // armed until here, so a provider that stalls mid-body is cut off too
+        attempt.done();
       }
     }
 

@@ -134,6 +134,8 @@ export default function JournalPage() {
   const [visibleChatMessageCount, setVisibleChatMessageCount] = useState(CHAT_RENDER_WINDOW);
   const [welcomed, setWelcomed] = useState(false);
   const [isTyping, setIsTyping] = useState(false);
+  // the agent's message as it is being written (recall replies stream); replaced by the final reply
+  const [streamingDraft, setStreamingDraft] = useState("");
   const [input, setInput] = useState("");
   const [panel, setPanel] = useState<ActivePanel>("none");
   const [step, setStep] = useState<"dream" | "sleep">("dream");
@@ -238,7 +240,7 @@ export default function JournalPage() {
 
   const messagesAreaRef = useRef<HTMLElement>(null);
   const replyFormRef = useRef<HTMLFormElement>(null);
-  const followRef = useRef({ count: 0, id: "", typing: false });
+  const followRef = useRef({ count: 0, id: "", typing: false, draft: 0 });
   const nearReplyRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const undoStack = useRef<string[]>([]);
@@ -479,24 +481,38 @@ export default function JournalPage() {
     // on phones the thread is part of the page (not its own scroll box): bring the reply line back into
     // view — but only when the conversation moved on (a message added or removed, or it started typing),
     // not when one was rewritten (feedback, goal, language), and not if the reader scrolled up to read
-    const last = { count: messages.length, id: messages.at(-1)?.id ?? "", typing: isTyping };
+    const last = { count: messages.length, id: messages.at(-1)?.id ?? "", typing: isTyping, draft: streamingDraft.length };
     const before = followRef.current;
     followRef.current = last;
+    const movedOn = last.count !== before.count || last.id !== before.id || (last.typing && !before.typing);
+    // a reply still being written grows the thread; follow it only while the reader is at the bottom
+    const draftGrew = last.draft > before.draft;
     if (getComputedStyle(messagesArea).overflowY === "visible") {
-      const movedOn = last.count !== before.count || last.id !== before.id || (last.typing && !before.typing);
-      if (movedOn && nearReplyRef.current) replyFormRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+      if ((movedOn || draftGrew) && nearReplyRef.current) {
+        replyFormRef.current?.scrollIntoView({ block: "end", behavior: movedOn ? "smooth" : "auto" });
+      }
+      return;
+    }
+    if (!movedOn && draftGrew) {
+      const atBottom = messagesArea.scrollHeight - messagesArea.scrollTop - messagesArea.clientHeight < 120;
+      if (atBottom) messagesArea.scrollTop = messagesArea.scrollHeight;
       return;
     }
     messagesArea.scrollTo({
       top: messagesArea.scrollHeight,
       behavior: "smooth",
     });
-  }, [messages, isTyping, hasContent]);
+  }, [messages, isTyping, hasContent, streamingDraft]);
 
   async function requestAgentReply(history: AgentHistoryMessage[]) {
+    setStreamingDraft("");
     const res = await fetch("/api/chat-dream", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        // recall replies stream their message as it is written; support replies arrive whole
+        Accept: "application/x-ndjson, application/json",
+      },
       body: JSON.stringify({
         messages: history,
         lang,
@@ -506,10 +522,15 @@ export default function JournalPage() {
       }),
     });
 
-    const data = (await res.json()) as AgentReply;
-
-    if (!res.ok) {
-      throw new Error(getApiErrorMessage(data.error, lang, J.signalLost));
+    let data: AgentReply;
+    if (res.ok && res.body && (res.headers.get("content-type") ?? "").includes("application/x-ndjson")) {
+      data = await readStreamedReply(res.body);
+    } else {
+      // a platform error page is not JSON; fall back to the generic message instead of a SyntaxError
+      data = (await res.json().catch(() => ({}))) as AgentReply;
+      if (!res.ok) {
+        throw new Error(getApiErrorMessage(data.error, lang, J.signalLost));
+      }
     }
 
     if (data.meta?.interactionId) {
@@ -517,6 +538,53 @@ export default function JournalPage() {
     }
 
     return data;
+  }
+
+  async function readStreamedReply(body: ReadableStream<Uint8Array>): Promise<AgentReply> {
+    let serverError: Error | null = null;
+    try {
+      return await readStreamEvents(body, (message) => { serverError = new Error(message); throw serverError; });
+    } catch (error) {
+      // a dropped connection (TypeError) or a garbled line (SyntaxError) shows the usual localized
+      // message, never the browser's technical text
+      if (error === serverError) throw error;
+      throw new Error(J.signalLost);
+    }
+  }
+
+  async function readStreamEvents(body: ReadableStream<Uint8Array>, fail: (message: string) => never): Promise<AgentReply> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let draft = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        const event = JSON.parse(line) as
+          | { type: "delta"; text: string }
+          | { type: "reset" }
+          | { type: "done"; reply: AgentReply }
+          | { type: "error"; error?: string };
+        if (event.type === "delta") {
+          draft += event.text;
+          setStreamingDraft(draft);
+        } else if (event.type === "reset") {
+          draft = "";
+          setStreamingDraft("");
+        } else if (event.type === "done") {
+          return event.reply;
+        } else {
+          fail(getApiErrorMessage(event.error, lang, J.signalLost));
+        }
+      }
+    }
+    throw new Error(J.signalLost); // the stream ended without a final reply
   }
 
   function agentReplyMessage(data: AgentReply): ChatMessage {
@@ -587,6 +655,7 @@ export default function JournalPage() {
       ]);
     } finally {
       setIsTyping(false);
+      setStreamingDraft("");
     }
   }
 
@@ -623,6 +692,7 @@ export default function JournalPage() {
       ]);
     } finally {
       setIsTyping(false);
+      setStreamingDraft("");
     }
   }
 
@@ -780,7 +850,7 @@ export default function JournalPage() {
         preSleepActivity: preSleepActivity || undefined,
       }),
     });
-    const data = (await res.json()) as {
+    const data = (await res.json().catch(() => ({}))) as {
       mood?: string; stressScore?: number | null;
       people?: string[]; locations?: string[]; symbols?: string[];
       sleepInsight?: string; title?: string; visualBrief?: string; error?: string;
@@ -1395,7 +1465,13 @@ export default function JournalPage() {
           </div>
         ))}
 
-        {isTyping && slip(<p className={css.slipText}>{inkDots}</p>, css.typing, { role: "status", "aria-label": N.thinking })}
+        {isTyping && (streamingDraft
+          // aria-busy: screen readers wait for the finished reply instead of reading every word
+          ? <div className={`nb-slip ${css.slip}`} aria-busy="true">
+              <span className="nb-slip-label" aria-hidden>{N.aiLabel}</span>
+              <p className={css.slipText}>{streamingDraft}</p>
+            </div>
+          : slip(<p className={css.slipText}>{inkDots}</p>, css.typing, { role: "status", "aria-label": N.thinking }))}
 
         {agentReadyToAnalyze && (
           <div className={`nb-slip ${css.slip} ${css.decision}`}>

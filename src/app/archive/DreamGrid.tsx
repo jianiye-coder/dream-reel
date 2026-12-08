@@ -951,7 +951,7 @@ function DreamEditorModal({
           preSleepActivity: form.preSleepActivity || undefined,
         }),
       });
-      const payload = (await response.json()) as {
+      const payload = (await response.json().catch(() => ({}))) as {
         title?: string;
         mood?: string;
         stressScore?: number | null;

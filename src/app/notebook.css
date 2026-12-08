@@ -21,7 +21,7 @@
 
   --serif: var(--font-nb-serif), "Songti SC", serif;
   --latin: var(--font-nb-latin), var(--font-nb-serif), serif;
-  --hand: "LXGW WenKai", "Kaiti SC", serif;
+  --hand: "LXGW WenKai UI", "LXGW WenKai", "Kaiti SC", serif;
   --script: var(--font-nb-script), cursive;
   --mono: var(--font-nb-mono), ui-monospace, monospace;
 

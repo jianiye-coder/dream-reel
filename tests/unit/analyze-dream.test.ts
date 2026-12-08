@@ -123,3 +123,40 @@ describe("POST /api/analyze-dream usage accounting", () => {
     expect(billing.refundConsumedUsage).not.toHaveBeenCalled();
   });
 });
+
+describe("POST /api/analyze-dream time budget", () => {
+  beforeEach(() => {
+    process.env.OPENAI_API_KEY = "test-key";
+    process.env.GROQ_API_KEY = "groq-test-key";
+    billing.checkAndConsumeUsage.mockResolvedValue({ allowed: true, usagePeriodId: 42, status: {} });
+    billing.refundConsumedUsage.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+  });
+
+  it("answers TIMEOUT and refunds once when both providers stall mid-body", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }),
+    }) as unknown as Response);
+
+    const pending = POST(request());
+    await vi.advanceTimersByTimeAsync(80_000);
+    const response = await pending;
+
+    expect(response.status).toBe(504);
+    expect(await response.json()).toEqual({ error: "TIMEOUT" });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(billing.refundConsumedUsage).toHaveBeenCalledOnce();
+  });
+});

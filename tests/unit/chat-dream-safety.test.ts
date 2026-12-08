@@ -291,6 +291,48 @@ describe("dream chat safety routing", () => {
     }));
   });
 
+  it("cuts off a provider that stalls mid-body and still answers from the fallback within budget", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    process.env.GROQ_API_KEY = "groq-unit-test-key";
+    vi.spyOn(console, "info").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).includes("groq")) {
+        // headers arrive, then the body never does until the request is aborted
+        return {
+          ok: true,
+          status: 200,
+          json: () => new Promise((_, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+          }),
+        } as unknown as Response;
+      }
+      return Response.json({ choices: [{ message: { content: JSON.stringify({
+        message: "Let's stay with the station.",
+        questions: ["What did the station feel like?"],
+        stage: "exploring",
+        nextAction: "ask_followup",
+        memory: { missingDetails: [], observedSignals: ["station"] },
+      }) } }] });
+    });
+
+    const pending = POST(new NextRequest("http://localhost/api/chat-dream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ lang: "en", messages: [{ role: "user", content: "I was in a station, then I woke up." }] }),
+    }));
+    await vi.advanceTimersByTimeAsync(30_000);
+    const response = await pending;
+    vi.useRealTimers();
+
+    expect(response.status).toBe(200);
+    expect((await response.json()).meta).toMatchObject({ provider: "openai" });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(agentMetrics.scheduleDreamAgentRequestOutcome).toHaveBeenCalledWith(7, expect.objectContaining({
+      outcome: "success", provider: "openai", providerAttempts: 2, fallbackUsed: true,
+    }));
+  });
+
   it("refunds usage once when both providers fail", async () => {
     process.env.GROQ_API_KEY = "groq-unit-test-key";
     vi.spyOn(console, "error").mockImplementation(() => undefined);

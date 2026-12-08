@@ -13,6 +13,7 @@ import "@fontsource/ibm-plex-mono/500.css";
 import "@fontsource/pinyon-script/400.css"; // --font-nb-script
 import "lxgw-wenkai-webfont/lxgwwenkai-regular.css"; // --hand
 import "./fonts.css";
+import "./ui-fonts.css"; // "… UI" faces with just the interface's characters (scripts/ui-fonts/build.py)
 import { SessionProvider } from "next-auth/react";
 import { LanguageProvider } from "@/contexts/LanguageContext";
 import { SkipLink } from "@/components/SkipLink";

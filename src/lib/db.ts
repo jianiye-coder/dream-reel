@@ -33,7 +33,14 @@ export function getPool(): Pool {
 
 // Bump this whenever you add new migrations. ensureSchema will skip all DDL
 // once this version is recorded in the DB, making cold starts near-instant.
+// Expand, then contract: production migrates at the end of the build, while the previous
+// deployment still serves (and Instant Rollback can bring it back). So a release may add tables
+// and columns, but must not drop or rename anything the previous release still uses; drop it one
+// release later. See docs/database.md.
 const SCHEMA_VERSION = 12;
+
+/** A pool or one checked-out connection; schema setup runs on a single connection in one transaction. */
+type Queryable = Pick<PoolClient, "query">;
 
 let schemaReady = false;
 let schemaReadyPromise: Promise<void> | null = null;
@@ -41,7 +48,7 @@ let schemaReadyPromise: Promise<void> | null = null;
 // Sign-up and sign-in normalise emails (lib/email), and the unique index on LOWER(email)
 // keeps a mixed-case duplicate from ever being stored. Production has had the index since v5 (#18);
 // a database that predates it and holds case-duplicates must merge them by hand first.
-async function normalizeUserEmails(pool: Pool): Promise<void> {
+async function normalizeUserEmails(pool: Queryable): Promise<void> {
   await pool.query(`UPDATE users SET email = LOWER(TRIM(email)) WHERE email <> LOWER(TRIM(email))`);
   await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_unique ON users (LOWER(email))`);
 }
@@ -103,12 +110,11 @@ export async function ensureSchema(): Promise<void> {
   await schemaReadyPromise;
 }
 
-// Arbitrary constant for pg_advisory_lock; only Dream Reel's schema setup uses it.
+// Arbitrary constant for pg_advisory_xact_lock; only Dream Reel's schema setup uses it.
 const SCHEMA_LOCK_KEY = 0x44524d52; // "DRMR"
 
-// Must never raise: pg-pool destroys a connection whose query errors, which would also drop
-// the advisory lock held on it. Check the table exists instead of catching "undefined table".
-async function schemaVersionApplied(pool: Pool): Promise<boolean> {
+// Checks the table exists instead of catching "undefined table", which would abort the transaction.
+async function schemaVersionApplied(pool: Queryable): Promise<boolean> {
   const { rows } = await pool.query<{ present: boolean }>(
     "SELECT to_regclass('schema_version') IS NOT NULL AS present",
   );
@@ -124,7 +130,7 @@ async function schemaVersionApplied(pool: Pool): Promise<boolean> {
  * and take away those roles' grants, now and for tables created later.
  * Only touches what this role owns, so a table someone else added cannot make it fail.
  */
-export async function lockDownPublicApi(db: Pool | PoolClient): Promise<void> {
+export async function lockDownPublicApi(db: Queryable): Promise<void> {
   await db.query(`
     DO $$
     DECLARE
@@ -157,19 +163,9 @@ async function ensureSchemaInternal(): Promise<void> {
 
   const pool = getPool();
 
-  // Fast path on cold starts: this version is already applied, skip all DDL.
-  if (!(await schemaVersionApplied(pool))) {
-    // Concurrent `CREATE ... IF NOT EXISTS` from several instances races inside Postgres
-    // (duplicate key in pg_type), e.g. right after a deploy bumps SCHEMA_VERSION. Serialise
-    // the DDL with a session lock. The pool has a single connection, so the lock and every
-    // query in applySchema run on the same session.
-    await pool.query("SELECT pg_advisory_lock($1)", [SCHEMA_LOCK_KEY]);
-    try {
-      if (!(await schemaVersionApplied(pool))) await applySchema(pool);
-    } finally {
-      await pool.query("SELECT pg_advisory_unlock($1)", [SCHEMA_LOCK_KEY]).catch(() => {});
-    }
-  }
+  // Fast path: production builds already migrated (scripts/migrate.ts), so this is one SELECT
+  // per cold start. The fallback below covers local development, tests and preview deployments.
+  if (!(await schemaVersionApplied(pool))) await migrateSchema(pool);
 
   // Re-encrypt only while a key rotation is configured; otherwise every row already uses the
   // current key and the scan would be wasted on each cold start.
@@ -177,7 +173,35 @@ async function ensureSchemaInternal(): Promise<void> {
   schemaReady = true;
 }
 
-async function applySchema(pool: Pool): Promise<void> {
+/**
+ * Applies the schema in one transaction on one connection. The transaction-scoped advisory lock
+ * serialises concurrent cold starts and deploys (`CREATE ... IF NOT EXISTS` from two sessions races
+ * inside Postgres), and unlike a session lock it also works through a transaction-mode pooler such
+ * as Supabase's port 6543. Postgres DDL is transactional, so a failed migration leaves nothing half done.
+ * Returns whether this call applied it (false: already at SCHEMA_VERSION).
+ */
+export async function migrateSchema(pool: Pool): Promise<boolean> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    // ALTER TABLE takes strong locks held to COMMIT; give up rather than queue live traffic behind it
+    await client.query("SET LOCAL lock_timeout = '5s'");
+    await client.query("SELECT pg_advisory_xact_lock($1)", [SCHEMA_LOCK_KEY]);
+    const applied = !(await schemaVersionApplied(client));
+    if (applied) await applySchema(client);
+    await client.query("COMMIT");
+    return applied;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export { SCHEMA_VERSION };
+
+async function applySchema(pool: Queryable): Promise<void> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS schema_version (
       version INTEGER PRIMARY KEY,
@@ -185,11 +209,11 @@ async function applySchema(pool: Pool): Promise<void> {
     );
   `);
 
-  // ── First-time / upgrade: run all DDL in parallel where safe ─────────────
+  // ── First-time / upgrade ─────────────────────────────────────────────────
+  // One connection inside one transaction (migrateSchema), so statements run in order.
 
-  // Core tables (create in parallel — no cross-dependencies at this level)
-  await Promise.all([
-    pool.query(`
+  // Core tables
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         name VARCHAR(255),
@@ -198,8 +222,8 @@ async function applySchema(pool: Pool): Promise<void> {
         image TEXT,
         password_hash TEXT
       );
-    `),
-    pool.query(`
+    `);
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS payment_events (
         id TEXT PRIMARY KEY,
         provider TEXT NOT NULL,
@@ -209,26 +233,24 @@ async function applySchema(pool: Pool): Promise<void> {
         processed_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
-    `),
-    pool.query(`
+    `);
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS ai_rate_limits (
         scope_key TEXT PRIMARY KEY,
         window_start TIMESTAMPTZ NOT NULL,
         request_count INTEGER NOT NULL DEFAULT 0
       );
-    `),
-    pool.query(`
+    `);
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS auth_rate_limits (
         scope_key TEXT PRIMARY KEY,
         window_start TIMESTAMPTZ NOT NULL,
         request_count INTEGER NOT NULL DEFAULT 0
       );
-    `),
-  ]);
+    `);
 
   // Tables that reference users (after users exists)
-  await Promise.all([
-    pool.query(`
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS morning_pages (
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         date DATE NOT NULL,
@@ -237,8 +259,8 @@ async function applySchema(pool: Pool): Promise<void> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         PRIMARY KEY (user_id, date)
       );
-    `),
-    pool.query(`
+    `);
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS dream_entries (
         id BIGSERIAL PRIMARY KEY,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -255,8 +277,8 @@ async function applySchema(pool: Pool): Promise<void> {
         image_url TEXT,
         asset_status TEXT
       );
-    `),
-    pool.query(`
+    `);
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS subscriptions (
         id BIGSERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -272,8 +294,8 @@ async function applySchema(pool: Pool): Promise<void> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE(provider, provider_subscription_id)
       );
-    `),
-    pool.query(`
+    `);
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS usage_periods (
         id BIGSERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -287,8 +309,8 @@ async function applySchema(pool: Pool): Promise<void> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE(user_id, period_start, period_end)
       );
-    `),
-    pool.query(`
+    `);
+  await pool.query(`
       CREATE TABLE IF NOT EXISTS agent_feedback (
         id BIGSERIAL PRIMARY KEY,
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -301,8 +323,7 @@ async function applySchema(pool: Pool): Promise<void> {
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE(user_id, interaction_id)
       );
-    `),
-  ]);
+    `);
 
   // Operational agent telemetry intentionally excludes dream text and model messages.
   await pool.query(`
@@ -344,37 +365,35 @@ async function applySchema(pool: Pool): Promise<void> {
     );
   `);
 
-  // All ALTER TABLE and CREATE INDEX in parallel (idempotent)
-  await Promise.all([
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS sleep_start TEXT;"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS wake_time TEXT;"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS sleep_quality INTEGER CHECK (sleep_quality BETWEEN 1 AND 5);"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS pre_sleep_meal TEXT;"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS pre_sleep_activity TEXT;"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS sleep_insight TEXT;"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS title TEXT;"),
-    pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS visual_brief TEXT;"),
-    pool.query("ALTER TABLE dream_agent_interactions ADD COLUMN IF NOT EXISTS policy_variant TEXT NOT NULL DEFAULT 'legacy-v1';"),
-    pool.query("ALTER TABLE agent_feedback ADD COLUMN IF NOT EXISTS policy_variant TEXT NOT NULL DEFAULT 'legacy-v1';"),
-    pool.query("ALTER TABLE payment_events ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'processed';"),
-    pool.query("ALTER TABLE payment_events ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ;"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_dream_entries_captured_at ON dream_entries (captured_at DESC);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_dream_entries_user_id ON dream_entries (user_id);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_dream_entries_user_captured_at_id ON dream_entries (user_id, captured_at DESC, id DESC);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_subscriptions_user_id ON subscriptions (user_id);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_subscriptions_customer ON subscriptions (provider, provider_customer_id);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_usage_periods_user_period ON usage_periods (user_id, period_start, period_end);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_ai_rate_limits_window_start ON ai_rate_limits (window_start);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window_start ON auth_rate_limits (window_start);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_agent_feedback_created_at ON agent_feedback (created_at DESC);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_agent_feedback_variant ON agent_feedback (variant, rating);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_agent_feedback_policy ON agent_feedback (policy_variant, rating);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_interactions_created_at ON dream_agent_interactions (created_at DESC);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_interactions_variant ON dream_agent_interactions (variant, provider, created_at DESC);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_interactions_policy ON dream_agent_interactions (policy_variant, provider, created_at DESC);"),
-    pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_request_outcomes_policy ON dream_agent_request_outcomes (policy_variant, outcome, created_at DESC);"),
-  ]);
+  // ALTER TABLE and CREATE INDEX (all idempotent)
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS sleep_start TEXT;");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS wake_time TEXT;");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS sleep_quality INTEGER CHECK (sleep_quality BETWEEN 1 AND 5);");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS pre_sleep_meal TEXT;");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS pre_sleep_activity TEXT;");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS sleep_insight TEXT;");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS title TEXT;");
+  await pool.query("ALTER TABLE dream_entries ADD COLUMN IF NOT EXISTS visual_brief TEXT;");
+  await pool.query("ALTER TABLE dream_agent_interactions ADD COLUMN IF NOT EXISTS policy_variant TEXT NOT NULL DEFAULT 'legacy-v1';");
+  await pool.query("ALTER TABLE agent_feedback ADD COLUMN IF NOT EXISTS policy_variant TEXT NOT NULL DEFAULT 'legacy-v1';");
+  await pool.query("ALTER TABLE payment_events ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'processed';");
+  await pool.query("ALTER TABLE payment_events ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ;");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_dream_entries_captured_at ON dream_entries (captured_at DESC);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_dream_entries_user_id ON dream_entries (user_id);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_dream_entries_user_captured_at_id ON dream_entries (user_id, captured_at DESC, id DESC);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_subscriptions_user_id ON subscriptions (user_id);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_subscriptions_customer ON subscriptions (provider, provider_customer_id);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_usage_periods_user_period ON usage_periods (user_id, period_start, period_end);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_ai_rate_limits_window_start ON ai_rate_limits (window_start);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_auth_rate_limits_window_start ON auth_rate_limits (window_start);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_agent_feedback_created_at ON agent_feedback (created_at DESC);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_agent_feedback_variant ON agent_feedback (variant, rating);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_agent_feedback_policy ON agent_feedback (policy_variant, rating);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_interactions_created_at ON dream_agent_interactions (created_at DESC);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_interactions_variant ON dream_agent_interactions (variant, provider, created_at DESC);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_interactions_policy ON dream_agent_interactions (policy_variant, provider, created_at DESC);");
+  await pool.query("CREATE INDEX IF NOT EXISTS idx_dream_agent_request_outcomes_policy ON dream_agent_request_outcomes (policy_variant, outcome, created_at DESC);");
 
   // v12: tables nothing reads any more. user_credits was the first usage meter (usage_periods
   // replaced it); accounts, sessions and verification_tokens belonged to the Auth.js adapter, which
