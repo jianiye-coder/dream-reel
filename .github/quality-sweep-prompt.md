@@ -50,7 +50,8 @@ If nothing is worth a change today, stop without writing anything. A quiet day i
   - data and privacy: `src/lib/db.ts`, `src/lib/dreams.ts`, `src/lib/dreamTextEncryption.ts`,
     `src/lib/safeServerLog.ts`, `src/lib/email.ts`, anything with "migration" in its path
   - any `package.json` / `package-lock.json`, `CLAUDE.md` or `AGENTS.md`, wherever it is
-  - the gates: `tests/unit/i18n-keys.test.ts`, `docs/golden-principles.md`, and every existing test
+  - the gates: `tests/unit/i18n-keys.test.ts`, `docs/golden-principles.md`, the owner runbook
+    `docs/operations.md`, and every existing test
     (add a new test file under `tests/unit/`, never edit or delete one)
   - plain-text, regular files only: no binaries, symlinks or executable files; ASCII paths
 - You cannot run the checks yourself. Make the change small and obviously correct; the workflow's
